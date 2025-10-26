@@ -1,0 +1,613 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { fade, fly, slide } from 'svelte/transition';
+	import Navigation from '$lib/components/Navigation.svelte';
+
+	// Svelte 5 runes
+	let schedules = $state<any[]>([]);
+	let activeSchedule = $state<any | null>(null);
+	let shifts = $state<any[]>([]);
+	let employees = $state<any[]>([]);
+	let shiftTemplates = $state<any[]>([]);
+	let isLoading = $state(true);
+	let showCreateModal = $state(false);
+	let showAddShiftModal = $state(false);
+	let selectedDate = $state<string>('');
+	let showAIModal = $state(false);
+	let aiAnalysis = $state<any>(null);
+	let isAutoAssigning = $state(false);
+
+	// New schedule form
+	let newSchedule = $state({
+		name: '',
+		startDate: '',
+		endDate: '',
+		notes: ''
+	});
+
+	// New shift form
+	let newShift = $state({
+		date: '',
+		templateId: '',
+		userId: '',
+		startTime: '',
+		endTime: '',
+		breakMinutes: '30'
+	});
+
+	const organizationId = 'org-demo-123';
+
+	// Derived - calendar dates for active schedule
+	const calendarDates = $derived(() => {
+		if (!activeSchedule) return [];
+
+		const dates: string[] = [];
+		const start = new Date(activeSchedule.startDate);
+		const end = new Date(activeSchedule.endDate);
+
+		for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
+			dates.push(d.toISOString().split('T')[0]);
+		}
+
+		return dates;
+	});
+
+	// Derived - shifts grouped by date
+	const shiftsByDate = $derived(() => {
+		const grouped: Record<string, any[]> = {};
+
+		shifts.forEach(shift => {
+			if (!grouped[shift.date]) {
+				grouped[shift.date] = [];
+			}
+			grouped[shift.date].push(shift);
+		});
+
+		return grouped;
+	});
+
+	async function loadData() {
+		isLoading = true;
+
+		try {
+			const [schedulesRes, employeesRes, templatesRes] = await Promise.all([
+				fetch(`/api/schedules?organizationId=${organizationId}`),
+				fetch(`/api/employees?organizationId=${organizationId}`),
+				fetch(`/api/shift-templates?organizationId=${organizationId}`)
+			]);
+
+			if (schedulesRes.ok) {
+				const data = await schedulesRes.json();
+				schedules = data.data || [];
+				if (schedules.length > 0 && !activeSchedule) {
+					activeSchedule = schedules[0];
+					await loadScheduleShifts(activeSchedule.id);
+				}
+			}
+
+			if (employeesRes.ok) {
+				const data = await employeesRes.json();
+				employees = (data.data || []).filter((e: any) => e.isActive);
+			}
+
+			if (templatesRes.ok) {
+				const data = await templatesRes.json();
+				shiftTemplates = data.data || [];
+			}
+		} catch (err) {
+			console.error('Error loading data:', err);
+		} finally {
+			isLoading = false;
+		}
+	}
+
+	async function loadScheduleShifts(scheduleId: string) {
+		try {
+			const response = await fetch(`/api/shifts?organizationId=${organizationId}&scheduleId=${scheduleId}`);
+			if (response.ok) {
+				const data = await response.json();
+				shifts = data.data || [];
+			}
+		} catch (err) {
+			console.error('Error loading shifts:', err);
+		}
+	}
+
+	async function createSchedule() {
+		try {
+			const response = await fetch('/api/schedules', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					...newSchedule,
+					organizationId,
+					status: 'draft'
+				})
+			});
+
+			if (response.ok) {
+				const data = await response.json();
+				showCreateModal = false;
+				newSchedule = { name: '', startDate: '', endDate: '', notes: '' };
+				await loadData();
+				activeSchedule = data.data;
+			}
+		} catch (err) {
+			console.error('Error creating schedule:', err);
+			alert('Failed to create schedule');
+		}
+	}
+
+	async function addShift() {
+		if (!activeSchedule) return;
+
+		try {
+			const template = shiftTemplates.find(t => t.id === newShift.templateId);
+
+			const response = await fetch('/api/shifts', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					organizationId,
+					scheduleId: activeSchedule.id,
+					templateId: newShift.templateId || null,
+					userId: newShift.userId || null,
+					date: newShift.date,
+					startTime: newShift.startTime || template?.startTime,
+					endTime: newShift.endTime || template?.endTime,
+					breakMinutes: parseInt(newShift.breakMinutes) || 0,
+					hourlyRate: employees.find(e => e.id === newShift.userId)?.hourlyRate || null
+				})
+			});
+
+			if (response.ok) {
+				showAddShiftModal = false;
+				newShift = { date: '', templateId: '', userId: '', startTime: '', endTime: '', breakMinutes: '30' };
+				await loadScheduleShifts(activeSchedule.id);
+			}
+		} catch (err) {
+			console.error('Error adding shift:', err);
+			alert('Failed to add shift');
+		}
+	}
+
+	function getEmployeeName(userId: string): string {
+		return employees.find(e => e.id === userId)?.fullName || 'Unassigned';
+	}
+
+	function getTemplateName(templateId: string): string {
+		return shiftTemplates.find(t => t.id === templateId)?.name || 'Custom';
+	}
+
+	function formatDate(dateStr: string): string {
+		const date = new Date(dateStr);
+		return date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+	}
+
+	function getDayOfWeek(dateStr: string): string {
+		const date = new Date(dateStr);
+		return date.toLocaleDateString('en-US', { weekday: 'long' });
+	}
+
+	async function autoAssignShifts() {
+		if (!activeSchedule) return;
+
+		isAutoAssigning = true;
+		try {
+			const requirements = calendarDates().flatMap(date => {
+				return shiftTemplates.map(template => ({
+					date,
+					templateId: template.id
+				}));
+			});
+
+			const response = await fetch(`/api/schedules/${activeSchedule.id}/auto-assign`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ requirements })
+			});
+
+			if (response.ok) {
+				const data = await response.json();
+				aiAnalysis = data.data;
+				showAIModal = true;
+				await loadScheduleShifts(activeSchedule.id);
+			} else {
+				alert('Auto-assign failed');
+			}
+		} catch (err) {
+			console.error('Auto-assign error:', err);
+			alert('Error during auto-assign');
+		} finally {
+			isAutoAssigning = false;
+		}
+	}
+
+	function getRiskColor(score: number): string {
+		if (score > 70) return 'text-red-600 bg-red-100';
+		if (score > 40) return 'text-yellow-600 bg-yellow-100';
+		return 'text-green-600 bg-green-100';
+	}
+
+	function getPriorityColor(priority: string): string {
+		if (priority === 'high') return 'bg-red-100 text-red-800 border-red-200';
+		if (priority === 'medium') return 'bg-yellow-100 text-yellow-800 border-yellow-200';
+		return 'bg-blue-100 text-blue-800 border-blue-200';
+	}
+
+	onMount(() => {
+		loadData();
+	});
+</script>
+
+<Navigation />
+<div class="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-indigo-50 p-6">
+	<div class="max-w-7xl mx-auto space-y-6">
+		<!-- Header -->
+		<div class="flex items-center justify-between" in:fly={{ y: -20, duration: 500 }}>
+			<div>
+				<h1 class="text-4xl font-bold text-gray-900 mb-2">
+					📅 Scheduling
+				</h1>
+				<p class="text-gray-600">
+					Create and manage work schedules for your team
+				</p>
+			</div>
+
+			<button
+				onclick={() => showCreateModal = true}
+				class="px-6 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-lg hover:shadow-xl transition-all duration-300 flex items-center gap-2 font-semibold"
+			>
+				<span class="text-xl">+</span>
+				New Schedule
+			</button>
+		</div>
+
+		{#if isLoading}
+			<div class="text-center py-20">
+				<div class="animate-spin rounded-full h-16 w-16 border-b-2 border-blue-600 mx-auto"></div>
+				<p class="text-gray-500 mt-4">Loading scheduling system...</p>
+			</div>
+		{:else}
+			<!-- Schedule Selector -->
+			{#if schedules.length > 0}
+				<div
+					class="bg-white/80 backdrop-blur-sm rounded-xl p-6 shadow-lg border border-white/20"
+					in:fly={{ y: 20, delay: 100, duration: 500 }}
+				>
+					<div class="flex items-center gap-4 flex-wrap">
+						<label class="text-sm font-medium text-gray-700">
+							Active Schedule:
+						</label>
+						<select
+							bind:value={activeSchedule}
+							onchange={() => activeSchedule && loadScheduleShifts(activeSchedule.id)}
+							class="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+						>
+							{#each schedules as schedule}
+								<option value={schedule}>
+									{schedule.name} ({schedule.startDate} to {schedule.endDate})
+								</option>
+							{/each}
+						</select>
+
+						{#if activeSchedule}
+							<div class="ml-auto flex items-center gap-3">
+								<span class="px-3 py-1 rounded-full text-xs font-medium bg-blue-100 text-blue-800">
+									{activeSchedule.status}
+								</span>
+								<button
+									onclick={() => autoAssignShifts()}
+									disabled={isAutoAssigning}
+									class="px-4 py-2 bg-gradient-to-r from-purple-600 to-pink-600 text-white rounded-lg hover:shadow-lg transition-all duration-300 flex items-center gap-2 disabled:opacity-50"
+								>
+									{#if isAutoAssigning}
+										<span class="animate-spin">⚡</span>
+										Auto-Assigning...
+									{:else}
+										<span>🤖</span>
+										AI Auto-Assign
+									{/if}
+								</button>
+								<button
+									onclick={() => {
+										selectedDate = calendarDates()[0] || '';
+										showAddShiftModal = true;
+									}}
+									class="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors"
+								>
+									+ Add Shift
+								</button>
+							</div>
+						{/if}
+					</div>
+				</div>
+			{:else}
+				<div
+					class="bg-white/80 backdrop-blur-sm rounded-xl p-12 text-center shadow-lg"
+					in:fly={{ y: 20, delay: 100, duration: 500 }}
+				>
+					<p class="text-gray-600 text-lg mb-4">No schedules yet</p>
+					<button
+						onclick={() => showCreateModal = true}
+						class="px-6 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700"
+					>
+						Create Your First Schedule
+					</button>
+				</div>
+			{/if}
+
+			<!-- Calendar View -->
+			{#if activeSchedule}
+				<div
+					class="bg-white/80 backdrop-blur-sm rounded-xl p-6 shadow-lg border border-white/20"
+					in:fly={{ y: 20, delay: 200, duration: 500 }}
+				>
+					<h2 class="text-2xl font-bold text-gray-900 mb-6">
+						Schedule Calendar
+					</h2>
+
+					<div class="space-y-4">
+						{#each calendarDates() as date, i}
+							<div
+								class="border border-gray-200 rounded-lg p-4 hover:bg-gray-50 transition-colors"
+								in:slide={{ delay: i * 30, duration: 300 }}
+							>
+								<div class="flex items-center justify-between mb-3">
+									<div>
+										<h3 class="text-lg font-semibold text-gray-900">
+											{getDayOfWeek(date)}
+										</h3>
+										<p class="text-sm text-gray-600">{formatDate(date)}</p>
+									</div>
+									<button
+										onclick={() => {
+											selectedDate = date;
+											newShift.date = date;
+											showAddShiftModal = true;
+										}}
+										class="px-3 py-1 bg-blue-100 text-blue-700 rounded-lg hover:bg-blue-200 transition-colors text-sm font-medium"
+									>
+										+ Add Shift
+									</button>
+								</div>
+
+								<!-- Shifts for this date -->
+								{#if shiftsByDate()[date] && shiftsByDate()[date].length > 0}
+									<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+										{#each shiftsByDate()[date] as shift}
+											<div class="bg-gradient-to-br from-blue-50 to-indigo-50 rounded-lg p-3 border border-blue-200">
+												<div class="flex items-start justify-between mb-2">
+													<div class="flex-1">
+														<p class="font-semibold text-gray-900">
+															{getEmployeeName(shift.userId)}
+														</p>
+														<p class="text-xs text-gray-600">
+															{getTemplateName(shift.templateId)}
+														</p>
+													</div>
+													<span class="px-2 py-1 bg-blue-200 text-blue-800 rounded text-xs font-medium">
+														{shift.totalHours}h
+													</span>
+												</div>
+												<div class="flex items-center gap-2 text-sm text-gray-700">
+													<span>⏰</span>
+													<span>{shift.startTime} - {shift.endTime}</span>
+												</div>
+											</div>
+										{/each}
+									</div>
+								{:else}
+									<p class="text-gray-400 text-sm italic">No shifts scheduled</p>
+								{/if}
+							</div>
+						{/each}
+					</div>
+				</div>
+			{/if}
+		{/if}
+	</div>
+</div>
+
+<!-- Create Schedule Modal -->
+{#if showCreateModal}
+	<div
+		class="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 z-50"
+		transition:fade
+		onclick={(e) => e.target === e.currentTarget && (showCreateModal = false)}
+	>
+		<div
+			class="bg-white rounded-2xl p-8 max-w-lg w-full shadow-2xl"
+			in:fly={{ y: 20, duration: 300 }}
+		>
+			<h2 class="text-2xl font-bold text-gray-900 mb-6">Create New Schedule</h2>
+
+			<form onsubmit={(e) => { e.preventDefault(); createSchedule(); }} class="space-y-4">
+				<div>
+					<label class="block text-sm font-medium text-gray-700 mb-1">
+						Schedule Name *
+					</label>
+					<input
+						type="text"
+						bind:value={newSchedule.name}
+						required
+						placeholder="e.g., Week of Dec 1-7"
+						class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+					/>
+				</div>
+
+				<div class="grid grid-cols-2 gap-4">
+					<div>
+						<label class="block text-sm font-medium text-gray-700 mb-1">
+							Start Date *
+						</label>
+						<input
+							type="date"
+							bind:value={newSchedule.startDate}
+							required
+							class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+						/>
+					</div>
+
+					<div>
+						<label class="block text-sm font-medium text-gray-700 mb-1">
+							End Date *
+						</label>
+						<input
+							type="date"
+							bind:value={newSchedule.endDate}
+							required
+							class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+						/>
+					</div>
+				</div>
+
+				<div>
+					<label class="block text-sm font-medium text-gray-700 mb-1">
+						Notes
+					</label>
+					<textarea
+						bind:value={newSchedule.notes}
+						rows="3"
+						placeholder="Add any notes or instructions..."
+						class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+					></textarea>
+				</div>
+
+				<div class="flex gap-3 pt-4">
+					<button
+						type="submit"
+						class="flex-1 px-6 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-lg hover:shadow-xl transition-all duration-300 font-semibold"
+					>
+						Create Schedule
+					</button>
+					<button
+						type="button"
+						onclick={() => showCreateModal = false}
+						class="px-6 py-3 bg-gray-200 text-gray-800 rounded-lg hover:bg-gray-300 transition-colors font-semibold"
+					>
+						Cancel
+					</button>
+				</div>
+			</form>
+		</div>
+	</div>
+{/if}
+
+<!-- Add Shift Modal -->
+{#if showAddShiftModal}
+	<div
+		class="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 z-50"
+		transition:fade
+		onclick={(e) => e.target === e.currentTarget && (showAddShiftModal = false)}
+	>
+		<div
+			class="bg-white rounded-2xl p-8 max-w-lg w-full shadow-2xl"
+			in:fly={{ y: 20, duration: 300 }}
+		>
+			<h2 class="text-2xl font-bold text-gray-900 mb-6">Add Shift</h2>
+
+			<form onsubmit={(e) => { e.preventDefault(); addShift(); }} class="space-y-4">
+				<div>
+					<label class="block text-sm font-medium text-gray-700 mb-1">
+						Date *
+					</label>
+					<input
+						type="date"
+						bind:value={newShift.date}
+						required
+						class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+					/>
+				</div>
+
+				<div>
+					<label class="block text-sm font-medium text-gray-700 mb-1">
+						Shift Template
+					</label>
+					<select
+						bind:value={newShift.templateId}
+						class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+					>
+						<option value="">Custom (enter times below)</option>
+						{#each shiftTemplates as template}
+							<option value={template.id}>
+								{template.name} ({template.startTime} - {template.endTime})
+							</option>
+						{/each}
+					</select>
+				</div>
+
+				<div class="grid grid-cols-2 gap-4">
+					<div>
+						<label class="block text-sm font-medium text-gray-700 mb-1">
+							Start Time *
+						</label>
+						<input
+							type="time"
+							bind:value={newShift.startTime}
+							required={!newShift.templateId}
+							class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+						/>
+					</div>
+
+					<div>
+						<label class="block text-sm font-medium text-gray-700 mb-1">
+							End Time *
+						</label>
+						<input
+							type="time"
+							bind:value={newShift.endTime}
+							required={!newShift.templateId}
+							class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+						/>
+					</div>
+				</div>
+
+				<div>
+					<label class="block text-sm font-medium text-gray-700 mb-1">
+						Assign Employee
+					</label>
+					<select
+						bind:value={newShift.userId}
+						class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+					>
+						<option value="">Unassigned (assign later)</option>
+						{#each employees as employee}
+							<option value={employee.id}>
+								{employee.fullName} - {employee.position || 'No position'}
+							</option>
+						{/each}
+					</select>
+				</div>
+
+				<div>
+					<label class="block text-sm font-medium text-gray-700 mb-1">
+						Break Minutes
+					</label>
+					<input
+						type="number"
+						bind:value={newShift.breakMinutes}
+						min="0"
+						class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+					/>
+				</div>
+
+				<div class="flex gap-3 pt-4">
+					<button
+						type="submit"
+						class="flex-1 px-6 py-3 bg-gradient-to-r from-green-600 to-emerald-600 text-white rounded-lg hover:shadow-xl transition-all duration-300 font-semibold"
+					>
+						Add Shift
+					</button>
+					<button
+						type="button"
+						onclick={() => showAddShiftModal = false}
+						class="px-6 py-3 bg-gray-200 text-gray-800 rounded-lg hover:bg-gray-300 transition-colors font-semibold"
+					>
+						Cancel
+					</button>
+				</div>
+			</form>
+		</div>
+	</div>
+{/if}
